@@ -1,0 +1,26 @@
+# Build outputs
+/target/
+/dist/
+
+# Debug & temp files
+*.pdb
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store
+
+# DSA Next local runtime/data (portable)
+/bin/*
+!/bin/README.md
+/runtime/*
+!/runtime/README.md
+/data/*
+!/data/README.md
+/dsa-next.local.json
+
+/dsx/target/
+/src/target/
+/.scratch/
+/dsx/.scratch/
+/node_modules/
+*.log

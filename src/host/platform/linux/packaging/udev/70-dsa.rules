@@ -1,0 +1,2 @@
+# The cameras, for the user whose session is in front.
+SUBSYSTEM=="video4linux", TAG+="uaccess"

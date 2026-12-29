@@ -1,0 +1,19 @@
+{
+  "kernel_process": {
+    "program": "/usr/lib/dsa/bin/dsa-kernel",
+    "kernel": "/usr/lib/dsa/kernel/vmlinux"
+  },
+  "images_dir": "/var/lib/dsa",
+  "first_image": { "version": "@IMAGE_VERSION@", "android_major": @ANDROID_MAJOR@, "build": @BUILD@ },
+  "update": {
+    "list_url": "@IMAGE_LIST_URL@",
+    "trusted_keys": ["@TRUSTED_KEY@"],
+    "channel": "@CHANNEL@"
+  },
+  "socket": "/run/dsa/host.sock",
+  "data_disk_size_gb": 64,
+  "kernel_cmdline": "",
+  "connect_timeout_secs": 120,
+  "stop_timeout_secs": 45,
+  "doze_delay_secs": 30
+}

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  setup.exe: the DSA Next package behind the original DSA setup screens (setup-ui\).
+
+  Build variables (-d): Version, ProductName, MsiPath, SetupUiDir (built setup-ui
+  output), Arch (x64 or arm64), SetupIcon (DSA Next .exe icon) and optionally
+  AndroidMajor and BundledImage.
+
+  Default folders: Program = [ProgramFiles64Folder]DSA Next and Data = the same
+  single folder. Both are freely changeable in the setup screens or on the
+  command line (InstallFolder=... DataFolder=...); no ProgramData split.
+-->
+<?if $(Arch) = arm64 ?>
+<?define BundleCondition = "NativeMachine = 43620" ?>
+<?else?>
+<?define BundleCondition = "VersionNT64" ?>
+<?endif?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+    <Bundle Name="$(ProductName)"
+            Manufacturer="DSA Next"
+            Version="$(Version)"
+            UpgradeCode="9227c3bb-91f1-4ef5-ba1d-1185e31a1e05"
+            IconSourceFile="$(SetupIcon)"
+            Condition="$(BundleCondition)">
+        <BootstrapperApplication SourceFile="$(SetupUiDir)\DsaSetup.exe">
+            <Payload SourceFile="$(SetupUiDir)\DsaSetup.exe.config" />
+            <Payload SourceFile="$(SetupUiDir)\mbanative.dll" />
+            <Payload SourceFile="$(SetupUiDir)\WixToolset.BootstrapperApplicationApi.dll" />
+        </BootstrapperApplication>
+
+        <!-- Overridable: setup.exe InstallFolder=... DataFolder=... sets them. -->
+        <Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles64Folder]DSA Next" Persisted="yes" bal:Overridable="yes" />
+        <Variable Name="DataFolder" Type="formatted" Value="[InstallFolder]" Persisted="yes" bal:Overridable="yes" />
+        <Variable Name="UserDataFolder" Type="string" Value="%LOCALAPPDATA%\DSA Next" Persisted="yes" bal:Overridable="yes" />
+        <Variable Name="PortableFolder" Type="string" Value="" Persisted="yes" bal:Overridable="yes" />
+        <Variable Name="AppShortcutsFolder" Type="string" Value="" Persisted="yes" bal:Overridable="yes" />
+        <Variable Name="ImagesFolder" Type="string" Value="" Persisted="yes" bal:Overridable="yes" />
+        <Variable Name="DSA_ENABLE_VIRTUALIZATION" Type="string" Value="0" bal:Overridable="yes" />
+        <Variable Name="PackageArchitecture" Type="string" Value="$(Arch)" />
+        <?ifdef AndroidMajor ?>
+        <Variable Name="AndroidMajor" Type="string" Value="$(AndroidMajor)" />
+        <?endif?>
+        <?ifdef AndroidPinned ?>
+        <Variable Name="AndroidPinned" Type="string" Value="1" />
+        <?endif?>
+        <?ifdef BundledImage ?>
+        <Variable Name="BundledImage" Type="string" Value="1" />
+        <?endif?>
+
+        <Chain>
+            <MsiPackage Id="DsaPackage" SourceFile="$(MsiPath)" Visible="no">
+                <MsiProperty Name="INSTALLFOLDER" Value="[InstallFolder]" />
+                <MsiProperty Name="DATAFOLDER" Value="[DataFolder]" />
+                <MsiProperty Name="USERDATAFOLDER" Value="[UserDataFolder]" />
+                <MsiProperty Name="PORTABLEFOLDER" Value="[PortableFolder]" />
+                <MsiProperty Name="APPSHORTCUTSFOLDER" Value="[AppShortcutsFolder]" />
+                <MsiProperty Name="PORTABLEIMAGESFOLDER" Value="[ImagesFolder]" />
+                <MsiProperty Name="DSA_ENABLE_VIRTUALIZATION" Value="[DSA_ENABLE_VIRTUALIZATION]" />
+            </MsiPackage>
+        </Chain>
+    </Bundle>
+</Wix>

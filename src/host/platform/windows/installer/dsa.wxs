@@ -1,0 +1,408 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DSA Next package (MSI). Built by scripts\build.ps1 with WiX 5 and carried by
+  setup.exe (bundle.wxs), the original DSA setup flow adapted for DSA Next.
+
+  Layout (one default install directory, never ProgramData):
+    INSTALLFOLDER (C:\Program Files\DSA Next by default):
+      DSA Next programs, assets\ (shared runtime folder), dsa.ico, settings\DsaSettings.exe,
+      kernel\vmlinux (when staged) and optional Android image files.
+    DATAFOLDER (C:\Program Files\DSA Next by default, freely selectable):
+      dsa-hostd.json, installed-package.json, logs\, images\images\<version>\ (optional).
+
+  Build variables (-d): Version, ProductName, SourceDir (dist\DSA Next staging),
+  SettingsDir (dist\DSA Next\settings), optional ImageDir/ImageVersion/ImageManifest/
+  ImageApps/ImageNotice and KernelPresent.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+    <Package Name="$(ProductName)"
+             Manufacturer="DSA Next"
+             Version="$(Version)"
+             UpgradeCode="438b772e-5f42-4acd-9b9d-fa5588ddd333"
+             Scope="perMachine"
+             InstallerVersion="500"
+             Compressed="yes">
+        <MajorUpgrade Schedule="afterInstallExecute"
+                      AllowSameVersionUpgrades="yes"
+                      DowngradeErrorMessage="A newer DSA Next is already installed." />
+        <Property Id="ARPCOMMENTS" Value="DSA Next is an independent open source project. Android is a trademark of Google LLC." />
+        <Media Id="1" Cabinet="dsa-next.cab" EmbedCab="yes" />
+
+        <Property Id="DSA_ENABLE_VIRTUALIZATION" Secure="yes" />
+        <Property Id="REBOOT" Value="ReallySuppress" />
+
+        <!-- Keep the folders chosen by an earlier DSA Next installation on upgrade/repair. -->
+        <Property Id="INSTALLFOLDER">
+            <RegistrySearch Id="InstalledProgramFolder" Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="InstallFolder" Type="raw" Bitness="always64" />
+        </Property>
+        <Property Id="DATAFOLDER">
+            <RegistrySearch Id="InstalledDataFolder" Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="DataFolder" Type="raw" Bitness="always64" />
+        </Property>
+        <Property Id="USERDATAFOLDER" Secure="yes" />
+        <Property Id="INSTALLEDUSERDATAFOLDER">
+            <RegistrySearch Id="InstalledUserDataFolder" Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="UserDataFolder" Type="raw" Bitness="always64" />
+        </Property>
+        <SetProperty Id="USERDATAFOLDER" Value="[INSTALLEDUSERDATAFOLDER]" After="AppSearch" Sequence="both"
+                     Condition="NOT USERDATAFOLDER AND INSTALLEDUSERDATAFOLDER" />
+        <Property Id="PORTABLEFOLDER" Secure="yes">
+            <RegistrySearch Id="InstalledPortableFolder" Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="PortableFolder" Type="raw" Bitness="always64" />
+        </Property>
+        <Property Id="APPSHORTCUTSFOLDER" Secure="yes">
+            <RegistrySearch Id="InstalledAppShortcutsFolder" Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="AppShortcutsFolder" Type="raw" Bitness="always64" />
+        </Property>
+        <Property Id="PORTABLEIMAGESFOLDER" Secure="yes">
+            <RegistrySearch Id="InstalledImagesFolder" Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="ImagesFolder" Type="raw" Bitness="always64" />
+        </Property>
+        <SetDirectory Id="IMAGESFOLDER" Value="[PORTABLEIMAGESFOLDER]" Sequence="both" Condition="PORTABLEIMAGESFOLDER" />
+
+        <?if $(Arch) = arm64 ?>
+        <Property Id="NATIVEARCH">
+            <RegistrySearch Id="NativeArch" Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\Session Manager\Environment" Name="PROCESSOR_ARCHITECTURE" Type="raw" Bitness="always64" />
+        </Property>
+        <Launch Condition="Installed OR NATIVEARCH = &quot;ARM64&quot;"
+                Message="This is the ARM64 package of DSA Next, and this PC does not have an ARM64 processor. Install the x64 package instead." />
+        <?endif?>
+
+        <StandardDirectory Id="ProgramFiles64Folder">
+            <Directory Id="INSTALLFOLDER" Name="DSA Next">
+                <Directory Id="KERNELFOLDER" Name="kernel" />
+                <Directory Id="SETTINGSFOLDER" Name="settings" />
+            </Directory>
+            <!-- Data defaults to the same single DSA Next directory, never ProgramData.
+                 setup.exe/Burn and command-line INSTALLFOLDER=/DATAFOLDER= override both. -->
+            <Directory Id="DATAFOLDER" Name="DSA Next">
+                <Directory Id="IMAGESFOLDER" Name="images">
+                    <Directory Id="IMAGESTORE" Name="images">
+                        <?ifdef ImageVersion ?>
+                        <Directory Id="FIRSTIMAGEFOLDER" Name="$(ImageVersion)" />
+                        <?endif?>
+                    </Directory>
+                </Directory>
+                <Directory Id="LOGFOLDER" Name="logs" />
+            </Directory>
+        </StandardDirectory>
+
+        <util:CloseApplication Id="CloseTray"
+                               Target="dsa-tray.exe"
+                               CloseMessage="yes"
+                               PromptToContinue="no"
+                               RebootPrompt="no" />
+        <util:CloseApplication Id="CloseWindowManager"
+                               Target="dsa-wm.exe"
+                               CloseMessage="yes"
+                               PromptToContinue="no"
+                               RebootPrompt="no" />
+        <util:CloseApplication Id="CloseRenderer"
+                               Target="dsa-gfx.exe"
+                               CloseMessage="no"
+                               TerminateProcess="1"
+                               PromptToContinue="no"
+                               RebootPrompt="no" />
+        <util:CloseApplication Id="CloseSettingsApp"
+                               Target="DsaSettings.exe"
+                               CloseMessage="yes"
+                               PromptToContinue="no"
+                               RebootPrompt="no" />
+        <util:CloseApplication Id="CloseNextWindow"
+                               Target="dsa-next-window.exe"
+                               CloseMessage="yes"
+                               PromptToContinue="no"
+                               RebootPrompt="no" />
+
+        <Property Id="REINSTALLMODE" Value="amus" />
+
+        <!-- DSA Next settings app (settings\DsaSettings.exe) and its Start menu shortcut. -->
+        <ComponentGroup Id="SettingsApp" Directory="SETTINGSFOLDER">
+            <Component Id="SettingsExe" Guid="*">
+                <File Id="SettingsExe" Source="$(SettingsDir)\DsaSettings.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="SettingsShortcut" Guid="6a0d2c9e-41f3-4b7a-9e58-2d1c7f4a9b36" Condition="NOT PORTABLEFOLDER">
+                <Shortcut Id="SettingsShortcut"
+                          Directory="ProgramMenuFolder"
+                          Name="DSA Next"
+                          Description="DSA Next settings and status"
+                          Target="[#SettingsExe]"
+                          WorkingDirectory="SETTINGSFOLDER" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="SettingsShortcut" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <!-- Programs, shared assets and configuration. -->
+        <ComponentGroup Id="Service" Directory="INSTALLFOLDER">
+            <Component Id="HostdExe" Guid="*">
+                <File Id="HostdExe" Source="$(SourceDir)\dsa-hostd.exe" KeyPath="yes" />
+                <CreateFolder>
+                    <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)" />
+                </CreateFolder>
+                <ServiceInstall Id="DsaHost"
+                                Name="DsaHost"
+                                DisplayName="DSA Next Service"
+                                Description="Runs Android apps in their own windows on the desktop."
+                                Type="ownProcess"
+                                Start="auto"
+                                ErrorControl="normal"
+                                Account="LocalSystem"
+                                Arguments="service &quot;[DATAFOLDER]dsa-hostd.json&quot;">
+                    <PermissionEx Sddl="D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;SU)(A;;CCLCRPLORC;;;IU)(A;;CCLCRPLORC;;;AU)" />
+                    <util:ServiceConfig
+                        FirstFailureActionType="restart"
+                        SecondFailureActionType="restart"
+                        ThirdFailureActionType="restart"
+                        RestartServiceDelayInSeconds="5"
+                        ResetPeriodInDays="1" />
+                    <ServiceConfig FailureActionsWhen="failedToStopOrReturnedError"
+                                   OnInstall="yes"
+                                   OnReinstall="yes" />
+                </ServiceInstall>
+                <ServiceControl Id="DsaHost" Name="DsaHost" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+            </Component>
+            <Component Id="DsaExe" Guid="*">
+                <File Id="DsaExe" Source="$(SourceDir)\dsa.exe" KeyPath="yes" />
+                <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+            </Component>
+            <!-- Every other staged program, asset, icon and helper (never embedded in the EXEs). -->
+            <Files Include="$(SourceDir)\**">
+                <Exclude Files="$(SourceDir)\dsa-hostd.exe" />
+                <Exclude Files="$(SourceDir)\dsa.exe" />
+                <Exclude Files="$(SourceDir)\dsa-hostd.json" />
+                <Exclude Files="$(SourceDir)\installed-package.json" />
+                <Exclude Files="$(SourceDir)\dsa-next-state.json" />
+                <Exclude Files="$(SourceDir)\settings\**" />
+                <Exclude Files="$(SourceDir)\kernel\**" />
+                <Exclude Files="$(SourceDir)\images\**" />
+            </Files>
+        </ComponentGroup>
+
+        <!-- Service configuration and machine data in DATAFOLDER (same folder as the install by default). -->
+        <ComponentGroup Id="Data" Directory="DATAFOLDER">
+            <Component Id="Config" Guid="*" NeverOverwrite="yes">
+                <File Id="Config" Source="$(SourceDir)\dsa-hostd.json" KeyPath="yes" />
+                <CreateFolder>
+                    <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+                </CreateFolder>
+            </Component>
+            <Component Id="InstalledPackage" Guid="*">
+                <File Id="InstalledPackage" Source="$(SourceDir)\installed-package.json" KeyPath="yes" />
+                <RemoveFile Id="InstalledPackageOld" Name="installed-package.json" On="install" />
+            </Component>
+            <Component Id="InstalledFolders" Guid="5e6764b9-ac6a-419f-ad0e-f69724d05a5a">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="DataFolder" Type="string" Value="[DATAFOLDER]" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="UserDataFolder" Type="string" Value="[USERDATAFOLDER]" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="Version" Type="string" Value="[ProductVersion]" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="PortableFolder" Type="string" Value="[PORTABLEFOLDER]" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="AppShortcutsFolder" Type="string" Value="[APPSHORTCUTSFOLDER]" />
+                <RegistryValue Root="HKLM" Key="SOFTWARE\thisisthepy\DSA" Name="ImagesFolder" Type="string" Value="[PORTABLEIMAGESFOLDER]" />
+            </Component>
+            <Component Id="LogFolder" Directory="LOGFOLDER" Guid="3881831f-c7d6-4709-9747-1f68e230d7e4">
+                <CreateFolder />
+            </Component>
+            <Component Id="ImageStore" Directory="IMAGESTORE" Guid="bd8a3e82-b7f2-4af5-a110-fc9722072f5f">
+                <CreateFolder>
+                    <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+                </CreateFolder>
+            </Component>
+        </ComponentGroup>
+
+        <!-- Logon entries for DSA Next's tray icon and window manager. -->
+        <ComponentGroup Id="Startup" Directory="INSTALLFOLDER">
+            <Component Id="TrayRun" Guid="3b8e0f62-9d4a-4c1e-8f57-2a6d9c0b71e4" Condition="NOT PORTABLEFOLDER">
+                <RegistryValue Root="HKLM"
+                               Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                               Name="DsaNextTray"
+                               Type="string"
+                               Value="&quot;[INSTALLFOLDER]dsa-tray.exe&quot;"
+                               KeyPath="yes" />
+            </Component>
+            <Component Id="WindowManagerRun" Guid="c1904da8-fec3-46a3-9d9f-676d1873a52e" Condition="NOT PORTABLEFOLDER">
+                <RegistryValue Root="HKLM"
+                               Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                               Name="DsaNextWindowManager"
+                               Type="string"
+                               Value="&quot;[INSTALLFOLDER]dsa-wm.exe&quot;"
+                               KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <?ifdef KernelPresent ?>
+        <ComponentGroup Id="Kernel" Directory="KERNELFOLDER">
+            <Component Id="HostedKernel" Guid="*">
+                <File Id="HostedKernel" Source="$(SourceDir)\kernel\vmlinux" KeyPath="yes" />
+                <CreateFolder>
+                    <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)" />
+                </CreateFolder>
+            </Component>
+        </ComponentGroup>
+        <?endif?>
+
+        <?ifdef ImageVersion ?>
+        <ComponentGroup Id="FirstImage" Directory="FIRSTIMAGEFOLDER">
+            <?ifdef ImageManifest ?>
+            <Component Id="FirstImageManifest" Guid="*">
+                <File Id="FirstImageManifest" Source="$(ImageDir)\image.json" KeyPath="yes" />
+            </Component>
+            <Component Id="FirstImageSystem" Guid="*">
+                <File Id="FirstImageSystem" Source="$(ImageDir)\system.vhdx" KeyPath="yes" />
+            </Component>
+            <Component Id="FirstImageInitrd" Guid="*">
+                <File Id="FirstImageInitrd" Source="$(ImageDir)\initrd.img" KeyPath="yes" />
+            </Component>
+            <?ifdef ImageApps ?>
+            <Component Id="FirstImageApps" Guid="*">
+                <File Id="FirstImageApps" Source="$(ImageDir)\apps.zip" KeyPath="yes" />
+            </Component>
+            <?endif?>
+            <?ifdef ImageNotice ?>
+            <Component Id="FirstImageNotice" Guid="*">
+                <File Id="FirstImageNotice" Source="$(ImageDir)\$(ImageNotice)" KeyPath="yes" />
+            </Component>
+            <?endif?>
+            <?else?>
+            <Component Id="FirstImage" Guid="*">
+                <File Id="FirstImage" Source="$(ImageDir)\system.vhdx" KeyPath="yes" />
+            </Component>
+            <?endif?>
+        </ComponentGroup>
+        <?endif?>
+
+        <!-- Service lifecycle, uninstall cleanup and virtualization actions from the installed dsa-hostd/dsa. -->
+        <Binary Id="StopProgramsHost" SourceFile="$(SourceDir)\dsa-hostd.exe" />
+        <CustomAction Id="StopPrograms"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="stop-programs &quot;[INSTALLFOLDER]&quot;"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="HoldService"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="hold-service"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RestoreService"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="release-service --start"
+                      Execute="rollback"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="ReleaseService"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="release-service"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="StartWindowManagers"
+                      FileRef="HostdExe"
+                      ExeCommand="start-window-managers"
+                      Execute="commit"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="StartWindowManagersNow"
+                      FileRef="HostdExe"
+                      ExeCommand="start-window-managers"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RemoveImages"
+                      FileRef="HostdExe"
+                      ExeCommand="remove-images &quot;[IMAGESFOLDER]&quot;"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RemoveUpdates"
+                      FileRef="HostdExe"
+                      ExeCommand="remove-updates &quot;[DATAFOLDER]updates&quot;"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RemoveMachineData"
+                      FileRef="HostdExe"
+                      ExeCommand="remove-machine-data &quot;[DATAFOLDER]&quot;"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RemoveUserData"
+                      FileRef="HostdExe"
+                      ExeCommand="remove-user-data"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RollbackMachineData"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="remove-machine-data &quot;[DATAFOLDER]&quot;"
+                      Execute="rollback"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RollbackImages"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="remove-images &quot;[IMAGESFOLDER]&quot;"
+                      Execute="rollback"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="RollbackUpdates"
+                      BinaryRef="StopProgramsHost"
+                      ExeCommand="remove-updates &quot;[DATAFOLDER]updates&quot;"
+                      Execute="rollback"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="EnableVirtualization"
+                      FileRef="DsaExe"
+                      ExeCommand="virtualization fix --from-setup &quot;[DSA_ENABLE_VIRTUALIZATION]&quot;"
+                      Execute="commit"
+                      Impersonate="no"
+                      Return="ignore" />
+        <CustomAction Id="EnableVirtualizationNow"
+                      FileRef="DsaExe"
+                      ExeCommand="virtualization fix --from-setup &quot;[DSA_ENABLE_VIRTUALIZATION]&quot;"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <?ifdef ImageVersion ?>
+        <CustomAction Id="ReadyImage"
+                      FileRef="HostdExe"
+                      ExeCommand="ready-image &quot;[DATAFOLDER]dsa-hostd.json&quot;"
+                      Execute="deferred"
+                      Impersonate="no"
+                      Return="ignore" />
+        <?endif?>
+
+        <SetProperty Id="REINSTALL" Value="[DSA_NO_VALUE]" Before="CostFinalize" Sequence="both"
+                     Condition="NOT Installed AND REINSTALL" />
+
+        <InstallExecuteSequence>
+            <Custom Action="RestoreService" Before="HoldService" Condition="NOT UPGRADINGPRODUCTCODE" />
+            <Custom Action="HoldService" Before="StopServices" Condition="NOT UPGRADINGPRODUCTCODE" />
+            <Custom Action="StopPrograms" After="StopServices" Condition="NOT UPGRADINGPRODUCTCODE" />
+            <Custom Action="ReleaseService" After="InstallServices" Condition="NOT UPGRADINGPRODUCTCODE AND $HostdExe=3" />
+            <Custom Action="StartWindowManagers" After="RemoveExistingProducts" Condition="$HostdExe=3 AND NOT RollbackDisabled" />
+            <Custom Action="StartWindowManagersNow" After="StartWindowManagers" Condition="$HostdExe=3 AND RollbackDisabled" />
+            <Custom Action="RemoveUserData" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT REINSTALL AND ?HostdExe=3 AND $HostdExe=2" />
+            <Custom Action="RemoveMachineData" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT REINSTALL AND ?HostdExe=3 AND $HostdExe=2" />
+            <Custom Action="RemoveImages" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT REINSTALL AND ?HostdExe=3 AND $HostdExe=2" />
+            <Custom Action="RemoveUpdates" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT REINSTALL AND ?HostdExe=3 AND $HostdExe=2" />
+            <Custom Action="EnableVirtualization" After="WriteRegistryValues" Condition="DSA_ENABLE_VIRTUALIZATION AND DSA_ENABLE_VIRTUALIZATION &lt;&gt; &quot;0&quot; AND NOT UPGRADINGPRODUCTCODE AND $DsaExe=3 AND NOT RollbackDisabled" />
+            <Custom Action="EnableVirtualizationNow" After="EnableVirtualization" Condition="DSA_ENABLE_VIRTUALIZATION AND DSA_ENABLE_VIRTUALIZATION &lt;&gt; &quot;0&quot; AND NOT UPGRADINGPRODUCTCODE AND $DsaExe=3 AND RollbackDisabled" />
+            <?ifdef ImageVersion ?>
+            <Custom Action="ReadyImage" Before="RollbackMachineData" Condition="$HostdExe=3" />
+            <?endif?>
+            <Custom Action="RollbackUpdates" Before="StartServices" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND $HostdExe=3" />
+            <Custom Action="RollbackImages" Before="RollbackUpdates" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND $HostdExe=3" />
+            <Custom Action="RollbackMachineData" Before="RollbackImages" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND $HostdExe=3" />
+            <ScheduleReboot After="InstallFinalize" Condition="DSA_ENABLE_VIRTUALIZATION AND DSA_ENABLE_VIRTUALIZATION &lt;&gt; &quot;0&quot; AND NOT UPGRADINGPRODUCTCODE AND $DsaExe=3" />
+        </InstallExecuteSequence>
+
+        <Feature Id="Main" Title="DSA Next" Level="1">
+            <ComponentGroupRef Id="Service" />
+            <ComponentGroupRef Id="SettingsApp" />
+            <ComponentGroupRef Id="Data" />
+            <ComponentGroupRef Id="Startup" />
+            <?ifdef KernelPresent ?>
+            <ComponentGroupRef Id="Kernel" />
+            <?endif?>
+            <?ifdef ImageVersion ?>
+            <ComponentGroupRef Id="FirstImage" />
+            <?endif?>
+        </Feature>
+    </Package>
+</Wix>

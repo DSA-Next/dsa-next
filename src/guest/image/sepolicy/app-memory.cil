@@ -1,0 +1,12 @@
+; Desktop Subsystem for Android (DSA)
+; The agent's request for the apps the user uses (dsa-app-memory.rc): the way back for an app
+; an earlier version compiled with speed (app-compile.sh). The agent, a platform app, sets the
+; request; init runs the script as the shell, which may already ask the package manager for it.
+(type dsa_app_memory_prop)
+(roletype object_r dsa_app_memory_prop)
+(typeattributeset property_type (dsa_app_memory_prop))
+(typeattributeset vendor_property_type (dsa_app_memory_prop))
+(allow platform_app dsa_app_memory_prop (property_service (set)))
+(allow platform_app dsa_app_memory_prop (file (read open getattr map)))
+(allow shell dsa_app_memory_prop (property_service (set)))
+(allow shell dsa_app_memory_prop (file (read open getattr map)))

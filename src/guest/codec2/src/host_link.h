@@ -1,0 +1,108 @@
+// Copyright 2026 The DSA Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// One decoder's connection to the host's video port. The host decodes the
+// stream on its own GPU. Packets are queued by the component's thread and written by a
+// thread of the link's own (send_queue.h says why), and another reads the pictures back and
+// hands each to the component (message_reader.h).
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "message_reader.h"
+#include "send_queue.h"
+#include "shared_frames.h"
+#include "video_messages.h"
+
+namespace dsa::codec2 {
+
+// The formats the host decodes on its GPU, asked on a connection of its own. Nothing when
+// the host is not there (its window manager is not running) or refuses.
+std::optional<std::vector<CodecSupport>> queryCapabilities();
+
+class HostDecoder {
+   public:
+    // Takes each message as it comes, on the reading thread.
+    using MessageHandler = MessageReader::Handler;
+
+    ~HostDecoder();
+
+    // Opens a decoder on the host. On failure returns nothing and says why in `error`.
+    static std::unique_ptr<HostDecoder> open(Codec codec, uint32_t width, uint32_t height,
+                                             MessageHandler onMessage, std::string* error);
+
+    // A link over `fd`, a socket already past the open: the reader and the writer start at
+    // once. What open() makes, and what the tests make over a socket pair. `shared` is the
+    // memory the connection maps with the host, or null for none: the pictures and the large
+    // packets go there.
+    static std::unique_ptr<HostDecoder> adopt(
+        int fd, MessageHandler onMessage,
+        std::shared_ptr<device_ports::SharedFrames> shared = nullptr);
+
+    // Queues one encoded Envelope for the host, in order, without waiting for the host to
+    // read it, unless what waits unsent is at its bound: then it waits at most `wait`. A
+    // `droppable` frame is one a flush makes worthless (a packet of a picture). Closed once
+    // the host has gone.
+    PushResult send(const std::vector<uint8_t>& frame, bool droppable = false,
+                    std::chrono::milliseconds wait = std::chrono::milliseconds(500));
+
+    // Queues a flush in the place of the packets still unsent, at once: the host would only
+    // decode them before it read the flush. False once the host has gone.
+    bool sendFlush(const std::vector<uint8_t>& frame);
+
+    // Closes the connection and ends the reader and the writer; no message is handed on after
+    // (see MessageReader::stop() for a close from inside the handler).
+    void close();
+
+    // Whether the host said this stream's pictures may come in the shared memory.
+    bool sharedPictures() const { return mSharedPictures; }
+
+    // Where the slots of pictures in the shared memory go back: to the link while it is open,
+    // nowhere once it has closed (the host takes every slot of a connection back when it ends).
+    // A frame's picture holds this, so it outlives the link.
+    struct SlotReturns {
+        explicit SlotReturns(HostDecoder* link) : link(link) {}
+        void giveBack(uint32_t slot);
+        std::mutex lock;
+        HostDecoder* link;
+    };
+
+   private:
+    HostDecoder(int fd, MessageHandler onMessage, std::shared_ptr<device_ports::SharedFrames> shared);
+    void write();
+
+    int mFd;
+    // The memory the connection maps with the host. Each picture in it holds it too, so it is
+    // unmapped only once the link and the last of them are gone.
+    std::shared_ptr<device_ports::SharedFrames> mShared;
+    SendQueue mOutgoing;
+    std::atomic<bool> mClosed{false};
+    std::atomic<bool> mWriteFailed{false};
+    bool mSharedPictures = false;
+    // Before the reader, which hands frames that hold it from the moment it starts.
+    std::shared_ptr<SlotReturns> mReturns;
+    std::unique_ptr<MessageReader> mReader;
+    std::thread mWriter;
+};
+
+// `onMessage`, given each frame whose picture is in a slot of the shared memory with the
+// picture's bytes (Frame::shared) and with the slot's way back to the host through `returns`.
+// The slots are in the device's own part of `shared`; without one a frame in a slot has no bytes.
+MessageReader::Handler withSharedPictures(MessageReader::Handler onMessage,
+                                          std::shared_ptr<HostDecoder::SlotReturns> returns,
+                                          std::shared_ptr<device_ports::SharedFrames> shared = nullptr);
+
+// The bytes the pictures' part of a connection's memory needs for a stream of `width` by
+// `height`: the header's 64 KiB and room for as many pictures as the host lends at once.
+size_t connectionPictureBytes(uint32_t width, uint32_t height);
+
+}  // namespace dsa::codec2

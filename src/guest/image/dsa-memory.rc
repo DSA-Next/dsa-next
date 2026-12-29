@@ -1,0 +1,29 @@
+# The guest's memory, kept small so the host gets back what the guest is not using.
+#
+# The kernel's caches of file names and inodes (dentries and inodes, in slab) are weighed
+# against page cache when memory is reclaimed. At 200, twice the default, each reclaim takes
+# them back twice as readily: a desktop guest walks its APEX packages and app folders at boot
+# and seldom again, and a name looked up again is read from the page cache or the disk in
+# microseconds.
+#
+on boot
+    write /proc/sys/vm/vfs_cache_pressure 200
+
+# The guest has no zram: its kernel is a program of the host and its memory is the host's own,
+# which the host compresses and pages out itself, so a zram would keep a second, compressed copy
+# of it in the kernel's memory. The base device's init.cutf_cvm.rc runs swapon_all on its own
+# table once the boot completes, when persist.sys.zram_enabled is 1 (its vendor default), so
+# that is turned off each time it becomes 1: at the start from the vendor default, and again
+# when init loads the persistent properties, which Android 16 does after zygote-start. Both come
+# before the boot completes.
+on property:persist.sys.zram_enabled=1 && property:ro.boot.fstab_suffix=dsa_hosted
+    setprop persist.sys.zram_enabled 0
+
+# ueventd makes the kernel's devices root's alone. Every process that draws with the GPU maps its own
+# host-visible memory from the graphics memory device: SELinux opens it as it opens the GPU's, and
+# the kernel lets each file map only the memory of its own process. Each also makes the sync files
+# of the fences it exports on the sync device, which SELinux opens the same way; each open file is
+# a timeline of that process alone.
+on early-boot
+    chmod 0666 /dev/dsa_graphics_memory
+    chmod 0666 /dev/dsa_sync

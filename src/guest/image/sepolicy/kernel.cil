@@ -1,0 +1,20 @@
+; Desktop Subsystem for Android (DSA)
+; What the kernel's own threads do that the platform's policy does not expect.
+
+; The guest kernel keeps devtmpfs, and its kdevtmpfs thread adds a node to it for each device
+; the kernel finds after the policy is loaded. Android never mounts that devtmpfs: init mounts
+; a tmpfs on /dev and ueventd makes the nodes there. The platform's policy does not let the
+; kernel write devtmpfs's root, so each node was refused, and the denials (over a hundred a
+; boot) filled the kernel's audit queue before logd read it. The nodes are not needed, so the
+; refusal stays and is not logged.
+(dontaudit kernel device (dir (write add_name create search)))
+(dontaudit kernel device (chr_file (create setattr getattr)))
+(dontaudit kernel device (blk_file (create setattr getattr)))
+
+; A program of the host that reads Android's log connects to logd's reader socket through the
+; kernel's process, and the kernel makes that connection itself, in a kernel worker. So the
+; kernel writes the socket's node and connects to logd (every domain may already search /dev and
+; /dev/socket). logd sees root at the other end and sends every buffer; which records the user
+; sees is the host's.
+(allow kernel logdr_socket (sock_file (write)))
+(allow kernel logd (unix_stream_socket (connectto)))

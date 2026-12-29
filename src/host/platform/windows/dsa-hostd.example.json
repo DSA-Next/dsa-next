@@ -1,0 +1,12 @@
+{
+  "vm_name": "dsa-android",
+  "kernel": "C:\\Program Files\\DSA\\kernel\\vmlinux",
+  "kernel_process": { "program": "C:\\Program Files\\DSA\\dsa-kernel.exe" },
+  "system_image": "C:\\Program Files\\DSA\\images\\16.0.2\\system.vhdx",
+  "data_disk_size_gb": 64,
+  "pipe_name": "dsa-host",
+  "kernel_cmdline": "",
+  "connect_timeout_secs": 120,
+  "stop_timeout_secs": 45,
+  "doze_delay_secs": 30
+}

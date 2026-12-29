@@ -1,0 +1,180 @@
+; Desktop Subsystem for Android (DSA)
+; The guest's memory controls. init runs the commands of the vendor scripts (dsa-memory.rc,
+; dsa-channeld.rc) as vendor_init, which may write only the kernel settings it is given here.
+
+; /proc/sys/vm/vfs_cache_pressure has no label of its own, so it would be plain proc, which
+; vendor_init may not write. A type of its own opens it and nothing else.
+(type dsa_proc_vm_tunable)
+(roletype object_r dsa_proc_vm_tunable)
+(typeattributeset fs_type (dsa_proc_vm_tunable))
+(typeattributeset proc_type (dsa_proc_vm_tunable))
+(genfscon proc "/sys/vm/vfs_cache_pressure" (u object_r dsa_proc_vm_tunable ((s0) (s0))))
+(allow vendor_init dsa_proc_vm_tunable (file (write open getattr)))
+(allow init dsa_proc_vm_tunable (file (read write open getattr)))
+
+; vendor.dsa.memory.report (vendor_property_contexts): set by dsa-channeld as a memory report
+; starts, and by init's vendor scripts. Nothing else may set it.
+(type dsa_memory_prop)
+(roletype object_r dsa_memory_prop)
+(typeattributeset property_type (dsa_memory_prop))
+(typeattributeset vendor_property_type (dsa_memory_prop))
+(allow vendor_init dsa_memory_prop (property_service (set)))
+(allow vendor_init dsa_memory_prop (file (read open getattr map)))
+
+; The agent reports how free page reporting is doing with the rest of the guest's memory: the
+; free memory the host has back now, the memory reported since boot, and the reported memory
+; the host took back in with a neighbour (read-only parameters DSA's kernel adds). They are
+; plain sysfs otherwise, which no app may read; a type of their own opens these three files to
+; the agent alone, for reading.
+(type dsa_sysfs_page_reporting_stats)
+(roletype object_r dsa_sysfs_page_reporting_stats)
+(typeattributeset fs_type (dsa_sysfs_page_reporting_stats))
+(typeattributeset sysfs_type (dsa_sysfs_page_reporting_stats))
+(genfscon sysfs "/module/page_reporting/parameters/reported_kb" (u object_r dsa_sysfs_page_reporting_stats ((s0) (s0))))
+(genfscon sysfs "/module/page_reporting/parameters/reported_total_kb" (u object_r dsa_sysfs_page_reporting_stats ((s0) (s0))))
+(genfscon sysfs "/module/page_reporting/parameters/refaulted_total_kb" (u object_r dsa_sysfs_page_reporting_stats ((s0) (s0))))
+(allow system_app dsa_sysfs_page_reporting_stats (file (read open getattr)))
+(allow platform_app dsa_sysfs_page_reporting_stats (file (read open getattr)))
+
+; The agent reports how much compressed swap holds (zram's mm_stat) with the rest of the
+; guest's memory.
+(allow system_app sysfs_zram (dir (search)))
+(allow system_app sysfs_zram (file (read open getattr)))
+(allow platform_app sysfs_zram (dir (search)))
+(allow platform_app sysfs_zram (file (read open getattr)))
+;
+; And the page structures the kernel made after boot for the disks it maps in place and for
+; added memory (nr_memmap_pages in /proc/vmstat), which /proc/meminfo counts in no line.
+(allow system_app proc_vmstat (file (read open getattr)))
+(allow platform_app proc_vmstat (file (read open getattr)))
+
+; It also reports how much memory the guest has online (the online blocks in
+; /sys/devices/system/memory times block_size_bytes), so the host can tell memory the guest has
+; not yet handed back from memory Android uses. The platform leaves that folder plain sysfs,
+; whose files no app may read, so the report always came without it. A type of its own opens
+; this folder to the agent and nothing else.
+(type dsa_sysfs_memory)
+(roletype object_r dsa_sysfs_memory)
+(typeattributeset fs_type (dsa_sysfs_memory))
+(typeattributeset sysfs_type (dsa_sysfs_memory))
+(genfscon sysfs "/devices/system/memory" (u object_r dsa_sysfs_memory ((s0) (s0))))
+(allow system_app dsa_sysfs_memory (dir (search read open getattr)))
+(allow system_app dsa_sysfs_memory (file (read open getattr)))
+(allow platform_app dsa_sysfs_memory (dir (search read open getattr)))
+(allow platform_app dsa_sysfs_memory (file (read open getattr)))
+
+; Shared memory is a memfd. libcutils tries one in each process the first time it needs shared
+; memory: it sizes a test memfd and asks it the ashmem ioctls, and when any step is refused it
+; falls back to /dev/ashmem for the rest of that process's life, and DSA's kernel has no such
+; device. A memfd made by a domain with no tmpfs type of its own is plain tmpfs, which the
+; platform's policy gives only getattr, so the audio HAL and the software codecs fell back and
+; every message queue they made was invalid. No audio output ever opened, audio policy never
+; started, system_server asked for its audio ports ten times a second, and each click decoded
+; its sound effects again and failed.
+;
+; The other end of each queue maps the same memfd: audioserver and system_server the ones made
+; plain tmpfs, the HAL and the codecs those of audioserver and system_server.
+(allow hal_audio_server tmpfs (file (ioctl read write getattr map)))
+(allowx hal_audio_server tmpfs (ioctl file ((range 0x7701 0x770b))))
+(allow mediaswcodec tmpfs (file (ioctl read write getattr map)))
+(allowx mediaswcodec tmpfs (ioctl file ((range 0x7701 0x770b))))
+(allow audioserver tmpfs (file (read write getattr map)))
+(allow system_server tmpfs (file (read write getattr map)))
+(allow hal_audio_server audioserver_tmpfs (file (read write getattr map)))
+(allow hal_audio_server system_server_tmpfs (file (read write getattr map)))
+(allow mediaswcodec system_server_tmpfs (file (read write getattr map)))
+
+; The media services' memfds reach apps. An audio track's or a recording's control block is a
+; memfd audioserver makes, labelled audioserver_tmpfs; the buffers of a remote media extractor,
+; of the media player service and of the camera service are memfds labelled
+; mediaextractor_tmpfs, mediaserver_tmpfs and cameraserver_tmpfs. Android's own policy expects
+; them on /dev/ashmem, which every domain may use, so it never gave them the rules a memfd
+; needs once it crosses to another process (Android 17 gives them only for its memfd_file
+; class, which DSA's guest does not use):
+;
+; - An app runs at its own MLS level (s0 and its user's and app's categories) and the services
+;   at s0, and a file below the subject's level may be written only when its type is
+;   mlstrustedobject. Binder checks read and write on every memfd it carries, so the reply
+;   that carried an audio track's control block failed, AudioTrack reported "Could not get
+;   control block" (NO_INIT) and no app played a sound while SELinux was enforcing. An allow
+;   rule cannot lift a constraint, which is why allowing the apps the files did not help.
+;   system_server_tmpfs is mlstrustedobject for the same reason.
+; - The type rules follow the ones Android 17 gives the memfd_file class: apps may use the
+;   extractor's, the player service's and the camera service's memfds, the player service the
+;   extractor's and audioserver's, system_server audioserver's, the extractor the transcoding
+;   service's, and audioserver an app's and system_server's (the shared buffer of a static
+;   track, as SoundPool and the click sounds use).
+(typeattributeset mlstrustedobject (audioserver_tmpfs mediaextractor_tmpfs mediaserver_tmpfs cameraserver_tmpfs))
+(allow appdomain mediaextractor_tmpfs (file (read write getattr map)))
+(allow appdomain mediaserver_tmpfs (file (read write getattr map)))
+(allow appdomain cameraserver_tmpfs (file (read write getattr map)))
+(allow mediaserver mediaextractor_tmpfs (file (read write getattr map)))
+(allow mediaserver audioserver_tmpfs (file (read write getattr map)))
+(allow system_server audioserver_tmpfs (file (read write getattr map)))
+(allow mediaextractor mediatranscoding_tmpfs (file (read write getattr map)))
+(allow audioserver appdomain_tmpfs (file (read write getattr map)))
+(allow audioserver system_server_tmpfs (file (read write getattr map)))
+
+; The codec services' memfds reach every codec client, apps included: the queues of the buffer
+; pool connection between a codec and its client, which the codec service makes and the
+; client maps. The software codecs (mediaswcodec) and DSA's codec HAL (mediacodec) have no tmpfs
+; type of their own, so their memfds were plain tmpfs, which no client may map and an app may
+; not write at its MLS level. They get one type, as Android 17 lets apps use hal_codec2's
+; memfd_file objects, and it is mlstrustedobject for the apps.
+(type dsa_codec2_tmpfs)
+(roletype object_r dsa_codec2_tmpfs)
+(typeattributeset file_type (dsa_codec2_tmpfs))
+(typeattributeset mlstrustedobject (dsa_codec2_tmpfs))
+(typetransition mediaswcodec tmpfs file dsa_codec2_tmpfs)
+(typetransition mediacodec tmpfs file dsa_codec2_tmpfs)
+(allow hal_codec2_server dsa_codec2_tmpfs (file (ioctl read write getattr map)))
+(allowx hal_codec2_server dsa_codec2_tmpfs (ioctl file ((range 0x7701 0x770b))))
+(allow hal_codec2_client dsa_codec2_tmpfs (file (read write getattr map)))
+
+; The graphics memory device, /dev/dsa_graphics_memory (dsa_graphics_memory in DSA's kernel), is
+; labelled as the GPU is (gpu_device, make-image.py), so every domain that may use the GPU may open
+; it: each app's Vulkan driver maps its own host-visible memory there.
+;
+; DSA's sync device, /dev/dsa_sync (dsa_sync in DSA's kernel), is labelled gpu_device too
+; (make-image.py): each process that draws with the GPU makes the sync files of the Vulkan fences
+; it exports there, on a timeline of its own. The platform's policy opens gpu_device to every such
+; domain (untrusted, isolated, platform and privileged apps, system_server, SurfaceFlinger, the
+; composer) on Android 16 and 17, and its neverallows keep untrusted apps from a device type of
+; DSA's own. init sets the node's mode (dsa-memory.rc).
+(allow vendor_init gpu_device (chr_file (getattr setattr)))
+
+; The devices of the host's programs (make-image.py, HOST_PROGRAM_DEVICES), which the kernel has
+; where it is a program of the host itself. Each of these is for one service; the renderer's are
+; labelled gpu_device. The rule that opens a device is with its service's other rules.
+(type dsa_host_control_device)
+(roletype object_r dsa_host_control_device)
+(typeattributeset dev_type (dsa_host_control_device))
+(type dsa_host_keymint_device)
+(roletype object_r dsa_host_keymint_device)
+(typeattributeset dev_type (dsa_host_keymint_device))
+(type dsa_host_audio_device)
+(roletype object_r dsa_host_audio_device)
+(typeattributeset dev_type (dsa_host_audio_device))
+(type dsa_host_camera_device)
+(roletype object_r dsa_host_camera_device)
+(typeattributeset dev_type (dsa_host_camera_device))
+(type dsa_host_video_device)
+(roletype object_r dsa_host_video_device)
+(typeattributeset dev_type (dsa_host_video_device))
+(type dsa_host_sensors_device)
+(roletype object_r dsa_host_sensors_device)
+(typeattributeset dev_type (dsa_host_sensors_device))
+(type dsa_host_files_device)
+(roletype object_r dsa_host_files_device)
+(typeattributeset dev_type (dsa_host_files_device))
+; The window manager's print documents: the agent (platform_app: DSA's agent is a platform-signed
+; privileged app) opens a connection for each document an app prints and maps its memory, which the
+; window manager takes. Every app's printed documents go there, so only the agent's domain may open
+; it. It is an MLS-trusted object as the GPU's device is, since an app's domain runs at a level of
+; its own and writes a device at s0.
+(type dsa_host_print_device)
+(roletype object_r dsa_host_print_device)
+(typeattributeset dev_type (dsa_host_print_device))
+(typeattributeset mlstrustedobject (dsa_host_print_device))
+(allow platform_app dsa_host_print_device (chr_file (open read write ioctl getattr)))
+(allow platform_app self (unix_stream_socket (map)))

@@ -1,0 +1,72 @@
+//! The local API over Unix sockets, shared by the Linux and macOS hosts.
+//!
+//! The server binds a socket file whose permissions decide who may connect at all, and
+//! reads each client's user ID from the kernel (`SO_PEERCRED` on Linux, `getpeereid` on
+//! macOS), so it never trusts a user named in a message.
+//!
+//! `users` (on Linux) is the users the service acts for: their accounts, and running programs
+//! and making files as them.
+//!
+//! [`paths`] says where a Unix host keeps its files.
+//!
+//! [`fd_frames`] is the connection between the window manager and its graphics renderer
+//! process, whose frames can carry file descriptors, and [`renderer_launch`] starts that
+//! process.
+//!
+//! [`programs`] finds the programs the service starts.
+//!
+//! [`backup_folder`] keeps the user's backup folder to its owner alone.
+//!
+//! [`kernel_link`] is where a program of the host serves a guest whose kernel is a program of this
+//! host, and takes that kernel's connections alone, and [`kernel_process`] starts and stops that
+//! kernel. [`user_link`] is the same for the user's other
+//! programs, and over it [`graphics_memory_link`] is where the renderer takes the graphics memory
+//! that kernel lends, and [`print_documents_link`] where the print dialog's program takes the
+//! memory of each printed document.
+//!
+//! `volume_watch` (on macOS) says when the volume of the user's Android data changed.
+//!
+//! [`socket_starts`] tells a client of the local API when the service begins listening, by the
+//! socket appearing in its folder.
+//!
+//! [`user_languages`] reads the languages a user's Android starts in, as that user.
+//!
+//! [`log_reader`] connects to logd's reader socket through Android's kernel and passes the
+//! connection to `dsa logcat` over the local API's socket.
+
+pub mod backup_folder;
+#[cfg(unix)]
+pub use dsa_transport::fd_frames;
+#[cfg(unix)]
+pub mod graphics_memory_link;
+#[cfg(unix)]
+pub mod kernel_link;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod kernel_process;
+#[cfg(unix)]
+pub mod log_reader;
+pub mod paths;
+#[cfg(unix)]
+pub mod print_documents_link;
+#[cfg(unix)]
+pub mod process;
+pub mod programs;
+#[cfg(unix)]
+pub mod renderer_launch;
+#[cfg(unix)]
+pub mod signals;
+#[cfg(unix)]
+pub mod socket;
+#[cfg(unix)]
+pub mod socket_starts;
+#[cfg(unix)]
+pub mod stack_tray;
+pub mod user_languages;
+#[cfg(unix)]
+pub mod user_link;
+#[cfg(target_os = "linux")]
+pub mod users;
+#[cfg(target_os = "macos")]
+pub mod volume_watch;
+#[cfg(unix)]
+pub mod wake;

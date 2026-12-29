@@ -1,0 +1,472 @@
+package io.github.thisisthepy.dsa.agent.platform
+
+import android.app.ActivityManager
+import android.app.ActivityTaskManager
+import android.app.TaskStackListener
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.Rect
+import io.github.thisisthepy.dsa.agent.Log
+import io.github.thisisthepy.dsa.agent.tasks.ActivityName
+import io.github.thisisthepy.dsa.agent.tasks.DEFAULT_DISPLAY
+import io.github.thisisthepy.dsa.agent.tasks.RequestedOrientations
+import io.github.thisisthepy.dsa.agent.tasks.ScreenDp
+import io.github.thisisthepy.dsa.agent.tasks.SystemBarAppearances
+import io.github.thisisthepy.dsa.agent.tasks.TaskActivities
+import io.github.thisisthepy.dsa.agent.tasks.TaskBars
+import io.github.thisisthepy.dsa.agent.tasks.TaskBounds
+import io.github.thisisthepy.dsa.agent.tasks.TaskKind
+import io.github.thisisthepy.dsa.agent.tasks.TaskOrientation
+import io.github.thisisthepy.dsa.agent.tasks.fullScreenRequest
+import io.github.thisisthepy.dsa.agent.tasks.TaskSnapshot
+import io.github.thisisthepy.dsa.agent.tasks.TaskSource
+import io.github.thisisthepy.dsa.agent.tasks.TaskStack
+import io.github.thisisthepy.dsa.agent.tasks.TaskTokens
+import io.github.thisisthepy.dsa.agent.tasks.WidgetSetupTasks
+import io.github.thisisthepy.dsa.agent.tasks.handlesDensityChange
+import io.github.thisisthepy.dsa.agent.tasks.handlesFontScaleChange
+
+/**
+ * The guest's running tasks, from the activity task manager.
+ *
+ * Changes come from a task stack listener: the framework calls it when a task is created,
+ * removed, moved to the front, focused, or given a new description, and on any change to the
+ * task stack. Each call only says that something changed; the agent then reads every running
+ * task again. A task organizer would also report bounds, but registering one hands the
+ * organizer every task's surface and its transitions, which the guest's composer must keep,
+ * and only one organizer is active at a time.
+ *
+ * A task's bounds, focus and activity type are framework fields the SDK does not publish;
+ * they are read by reflection, which platform apps may use.
+ *
+ * A task's status bar appearance comes from the window manager's live reports to the status
+ * bar ([AndroidSystemBars]), each of which is a change like any other, and from its task
+ * description's appearance when that changes ([SystemBarAppearances]). A report speaks only of
+ * the focused window of its display; the description speaks of every task, focused or not, but
+ * not of every screen, so neither alone is enough.
+ */
+class AndroidTaskSource(
+    private val context: Context,
+    private val log: Log,
+    private val tokens: TaskTokens,
+) : TaskSource {
+    private val activityManager = context.getSystemService(ActivityManager::class.java)
+    private val fields = TaskFields(log)
+    private val themes = FullScreenThemes(context, log)
+
+    // Held so it is not collected while the framework calls it.
+    private var listener: TaskStackListener? = null
+
+    private val setups = WidgetSetupTasks(context.packageName, WidgetConfigureActivity::class.java.name)
+
+    private val orientations = RequestedOrientations()
+
+    private val activities = TaskActivities<ActivityInfo>(::manifestEntry) { packageName -> appInfo(packageName)?.sourceDir }
+
+    private val appearances = SystemBarAppearances()
+
+    // The status bar is also sent the apps' text toasts, which are drawn in the tasks' windows.
+    // And BiometricService's dialog that checks the user, which the host's own check answers.
+    private val systemBars = AndroidSystemBars(
+        log,
+        AndroidToasts(context, log, ::snapshot),
+        AndroidAuthDialogs(context, log) { AgentApplication.agent?.hostLock },
+    )
+
+    // Held while the tasks are read, so two reads at once do not mix up which tasks are setups.
+    override fun snapshot(): List<TaskSnapshot> = synchronized(setups) {
+        @Suppress("DEPRECATION")
+        val infos = activityManager.getRunningTasks(MAX_TASKS)
+        tokens.read(infos.mapNotNull { info -> fields.token(info)?.let { info.taskId to it } }.toMap())
+        val tasks = infos.map(::read)
+        activities.retain(infos.mapNotNull { rootOf(it)?.named() }.toSet())
+        setups.retain(tasks.map { it.taskId })
+        orientations.retain(tasks.map { it.taskId })
+        val bars = infos.associate { info ->
+            info.taskId to TaskBars(fields.displayId(info), fields.describedAppearance(info))
+        }
+        appearances.apply(tasks, bars)
+    }
+
+    override fun listen(onChange: () -> Unit) {
+        val changes = object : TaskStackListener() {
+            override fun onTaskStackChanged() = onChange()
+            override fun onTaskCreated(taskId: Int, componentName: ComponentName?) = onChange()
+            override fun onTaskRemoved(taskId: Int) = onChange()
+            override fun onTaskMovedToFront(taskInfo: ActivityManager.RunningTaskInfo?) = onChange()
+            override fun onTaskDescriptionChanged(taskInfo: ActivityManager.RunningTaskInfo?) = onChange()
+            override fun onTaskDisplayChanged(taskId: Int, newDisplayId: Int) = onChange()
+            override fun onTaskFocusChanged(taskId: Int, focused: Boolean) = onChange()
+
+            // An orientation asked for at run time is in no task's description.
+            override fun onActivityRequestedOrientationChanged(taskId: Int, requestedOrientation: Int) {
+                orientations.requested(taskId, requestedOrientation)
+                onChange()
+            }
+        }
+        ActivityTaskManager.getService().registerTaskStackListener(changes)
+        listener = changes
+        // A new appearance changes no task's description, so the task stack listener does
+        // not hear it: the tasks are read again for each report.
+        systemBars.listen { report ->
+            appearances.report(report)
+            onChange()
+        }
+    }
+
+    private fun read(info: ActivityManager.RunningTaskInfo): TaskSnapshot {
+        val root = rootOf(info)
+        val smallest = fields.minSize(info, context.resources.configuration.densityDpi)
+        val sent = fields.topActivity(info)
+        val top = activities.top((info.topActivity ?: root)?.named(), sent)
+        val rootEntry = activities.root(root?.named(), sent?.let { ActivityName(it.packageName, it.name) }, sent)
+        // A widget's setup runs above the agent's own activity, in a task that is the app's.
+        val owner = setups.owner(info.taskId, root?.packageName, root?.className, info.topActivity?.packageName, info.numActivities)
+        val setup = setups.isSetup(info.taskId)
+        val declared = fields.orientation(info)
+        // The orientation the top activity asked for while it runs counts as its declaration,
+        // else its manifest's. The manifest's is read as declared also where Android ignores it
+        // on a large screen because of the app's target SDK: the host turns the window instead.
+        val orientation = orientations.of(info.taskId, info.topActivity?.flattenToShortString(), declared)
+        return TaskSnapshot(
+            taskId = info.taskId,
+            kind = if (fields.activityType(info) == ACTIVITY_TYPE_STANDARD) TaskKind.APP else TaskKind.OTHER,
+            packageName = owner,
+            label = if (setup) label(info, info.topActivity ?: root, top) else label(info, root, rootEntry),
+            bounds = fields.bounds(info)?.let { TaskBounds(it.left, it.top, it.right, it.bottom) } ?: TaskBounds.EMPTY,
+            focused = fields.focused(info),
+            densityDpi = fields.densityDpi(info) ?: 0,
+            screenDp = fields.screenDp(info),
+            minWidth = smallest?.first ?: 0,
+            minHeight = smallest?.second ?: 0,
+            statusBarColor = fields.statusBarColor(info),
+            primaryColor = info.taskDescription?.primaryColor ?: 0,
+            orientation = orientation,
+            // Full screen whichever way an app asks for it: leaving freeform for the fullscreen
+            // windowing mode, a full screen theme, which is known before the activity has a
+            // window, or hiding both its status and navigation bars while it asks for
+            // landscape, in its manifest or at run time, as a player's full screen button does.
+            // Hiding both bars without landscape is told apart, so the host shows it as the
+            // user's setting for it says.
+            fullscreenRequest = fullScreenRequest(
+                fullscreenMode = fields.windowingMode(info) == WINDOWING_MODE_FULLSCREEN,
+                requestedVisibleTypes = fields.requestedVisibleTypes(info),
+                fullscreenTheme = themes.asks(top),
+                orientation = orientation,
+            ),
+            leftFreeform = fields.windowingMode(info) == WINDOWING_MODE_FULLSCREEN,
+            pictureInPicture = fields.windowingMode(info) == WINDOWING_MODE_PINNED,
+            transparentCaption = fields.transparentCaption(info),
+            // Whether Back lands on a screen the user saw is the agent's to tell, from the
+            // stack as it changes (BackStacks). A setup's own first screen is above the
+            // agent's: Back there cancels the setup, so a setup never offers it.
+            stack = if (setup) {
+                null
+            } else {
+                TaskStack(
+                    activities = info.numActivities,
+                    top = info.topActivity?.flattenToShortString(),
+                    topShows = !themes.drawsNothing(top),
+                    visible = fields.visible(info),
+                )
+            },
+            // Whether its manifest says it handles a change of density itself
+            // (ActivityInfo.configChanges includes density): Android relaunches any other
+            // activity whose density changes. False when the package manager does not know it.
+            handlesDensityChange = top?.let { handlesDensityChange(it.configChanges) } ?: false,
+            // An activity that declares it cannot be resized keeps its shape: the host resizes
+            // its window only from the corners, and turns it between portrait and landscape.
+            nonResizeable = fields.nonResizeable(info),
+            // The same for a change of font scale, of the top activity and of the root one
+            // under it, which Android restarts too when the user goes back to it. False when
+            // the package manager does not know the top activity.
+            activityPackages = listOfNotNull(
+                info.baseActivity?.packageName,
+                info.baseIntent?.component?.packageName,
+                info.topActivity?.packageName,
+                owner,
+            ).filter { it.isNotEmpty() }.toSet(),
+            handlesFontScaleChange = top != null && handlesFontScaleChange(top.configChanges) &&
+                (rootEntry == null || handlesFontScaleChange(rootEntry.configChanges)),
+            uid = uid(info, owner),
+        )
+    }
+
+    /**
+     * The root activity: the intent that started the task names the app that owns it, and keeps
+     * naming it. baseActivity is the lowest activity not finishing, which becomes a permission
+     * dialog's once the app's own activities below it finish.
+     */
+    private fun rootOf(info: ActivityManager.RunningTaskInfo): ComponentName? =
+        info.baseIntent?.component ?: info.baseActivity ?: info.topActivity
+
+    private fun ComponentName.named() = ActivityName(packageName, className)
+
+    /**
+     * The user ID the app [packageName] runs as; 0 when the package manager does not know it.
+     * The framework sends the one of the app whose intent started the task with the task; a
+     * widget's setup belongs to another app.
+     */
+    private fun uid(info: ActivityManager.RunningTaskInfo, packageName: String?): Int {
+        if (packageName.isNullOrEmpty()) return 0
+        if (packageName == info.baseIntent?.component?.packageName) {
+            fields.effectiveUid(info)?.takeIf { it > 0 }?.let { return it }
+        }
+        return appInfo(packageName)?.uid ?: 0
+    }
+
+    /**
+     * The installed app [packageName]; null when the package manager does not know it. The
+     * framework keeps the answer in this process until a package changes, so asking again is no
+     * call to the system server (PackageManager.getApplicationInfoAsUserCached).
+     */
+    private fun appInfo(packageName: String): ApplicationInfo? = try {
+        context.packageManager.getApplicationInfo(packageName, 0)
+    } catch (e: PackageManager.NameNotFoundException) {
+        null
+    }
+
+    /**
+     * The manifest entry of [activity], asked of the package manager; null when it does not know
+     * the activity.
+     */
+    private fun manifestEntry(activity: ActivityName): ActivityInfo? = try {
+        context.packageManager.getActivityInfo(ComponentName(activity.packageName, activity.className), 0)
+    } catch (e: PackageManager.NameNotFoundException) {
+        null
+    }
+
+    /**
+     * The task's own title, else the label of its [activity], whose manifest entry is [entry],
+     * else its app's, else the package.
+     */
+    private fun label(info: ActivityManager.RunningTaskInfo, activity: ComponentName?, entry: ActivityInfo?): String {
+        info.taskDescription?.label?.takeIf { it.isNotEmpty() }?.let { return it }
+        if (activity == null) return ""
+        val pm = context.packageManager
+        return (entry?.loadLabel(pm) ?: appInfo(activity.packageName)?.loadLabel(pm))?.toString() ?: activity.packageName
+    }
+
+    private companion object {
+        const val MAX_TASKS = 1000
+
+        // WindowConfiguration.ACTIVITY_TYPE_STANDARD: an app's own task, not home or recents.
+        const val ACTIVITY_TYPE_STANDARD = 1
+
+        // WindowConfiguration.WINDOWING_MODE_FULLSCREEN and WINDOWING_MODE_PINNED: on the
+        // freeform display, a task the app took to full screen, and one in picture-in-picture.
+        const val WINDOWING_MODE_FULLSCREEN = 1
+        const val WINDOWING_MODE_PINNED = 2
+    }
+}
+
+/**
+ * The task fields the SDK does not publish: TaskInfo.configuration (its density and screen
+ * size, and its windowConfiguration's bounds and activity type) and TaskInfo.isFocused. A
+ * field that cannot be read is logged once and read as unknown: no bounds, not focused, and
+ * not an app task, so nothing is reported that the agent cannot describe.
+ */
+private class TaskFields(private val log: Log) {
+    private val taskInfo = Class.forName("android.app.TaskInfo")
+    private val configuration = field { taskInfo.getField("configuration") }
+    private val windowConfiguration = field { android.content.res.Configuration::class.java.getField("windowConfiguration") }
+    private val getBounds = field { Class.forName("android.app.WindowConfiguration").getMethod("getBounds") }
+    private val getActivityType = field { Class.forName("android.app.WindowConfiguration").getMethod("getActivityType") }
+    private val getWindowingMode = field { Class.forName("android.app.WindowConfiguration").getMethod("getWindowingMode") }
+    private val topActivityInfo = optional { taskInfo.getField("topActivityInfo") }
+    private val effectiveUid = optional { taskInfo.getField("effectiveUid") }
+    private val token = optional { taskInfo.getField("token") }
+    // The insets types the task's top window asks to be visible (TaskInfo, Android 14 and
+    // later; not in the SDK).
+    private val requestedVisibleTypes = optional { taskInfo.getField("requestedVisibleTypes") }
+    private val isFocused = field { taskInfo.getField("isFocused") }
+    private val displayIdField = optional { taskInfo.getField("displayId") }
+    private val isVisible = optional { taskInfo.getField("isVisible") }
+    private val minWidth = field { taskInfo.getField("minWidth") }
+    private val minHeight = field { taskInfo.getField("minHeight") }
+    private val defaultMinSize = field { taskInfo.getField("defaultMinSize") }
+    // What an activity declares about its size (ActivityInfo; not in the SDK).
+    private val resizeMode = optional { android.content.pm.ActivityInfo::class.java.getField("resizeMode") }
+    private val minAspectRatio = optional { android.content.pm.ActivityInfo::class.java.getMethod("getMinAspectRatio") }
+    private val maxAspectRatio = optional { android.content.pm.ActivityInfo::class.java.getMethod("getMaxAspectRatio") }
+    private val taskDescription = ActivityManager.TaskDescription::class.java
+
+    // The appearance of the system bars of the task's top opaque activity, else of its top
+    // activity (TaskDescription, Android 15 and later; not in the SDK).
+    private val barsAppearance = optional {
+        try {
+            taskDescription.getMethod("getTopOpaqueSystemBarsAppearance")
+        } catch (e: NoSuchMethodException) {
+            taskDescription.getMethod("getSystemBarsAppearance")
+        }
+    }
+    private val getStatusBarColor = optional { taskDescription.getMethod("getStatusBarColor") }
+    private val warned = HashSet<String>()
+
+    fun bounds(info: ActivityManager.RunningTaskInfo): Rect? =
+        read("bounds") { getBounds!!.invoke(windowConfiguration(info)) as Rect }
+
+    fun activityType(info: ActivityManager.RunningTaskInfo): Int? =
+        read("activity type") { getActivityType!!.invoke(windowConfiguration(info)) as Int }
+
+    /** The density the task's configuration gives its app, as a host window asked for it. */
+    fun densityDpi(info: ActivityManager.RunningTaskInfo): Int? =
+        read("density") { (configuration!!.get(info) as android.content.res.Configuration).densityDpi }
+
+    /**
+     * The screen size the task's configuration gives its app, which the agent holds while
+     * the task's window is resized. Null while any of it is undefined (0).
+     */
+    fun screenDp(info: ActivityManager.RunningTaskInfo): ScreenDp? =
+        read("screen size") {
+            val config = configuration!!.get(info) as android.content.res.Configuration
+            ScreenDp(config.screenWidthDp, config.screenHeightDp, config.smallestScreenWidthDp)
+        }?.takeIf { it.widthDp > 0 && it.heightDp > 0 && it.smallestWidthDp > 0 }
+
+    /**
+     * The smallest size the framework gives the task, in pixels: what its activity declares
+     * (TaskInfo.minWidth and minHeight, -1 when it declares nothing), else the framework's
+     * default (TaskInfo.defaultMinSize, in dp at the density of the display [displayDensityDpi]).
+     */
+    fun minSize(info: ActivityManager.RunningTaskInfo, displayDensityDpi: Int): Pair<Int, Int>? =
+        read("smallest size") {
+            val default = defaultMinSize!!.getInt(info) * displayDensityDpi / DENSITY_BASE
+            val width = minWidth!!.getInt(info)
+            val height = minHeight!!.getInt(info)
+            Pair(if (width > 0) width else default, if (height > 0) height else default)
+        }
+
+    /**
+     * Whether the task's app asked to draw its own title bar: its task description carries
+     * WindowInsetsController's APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND, which is how
+     * Android's own desktop windows tell (TaskInfo.isTransparentCaptionBarAppearance in the
+     * window manager shell reads the same bit of the top opaque activity's appearance). False
+     * when the framework does not say.
+     */
+    fun transparentCaption(info: ActivityManager.RunningTaskInfo): Boolean {
+        val description = info.taskDescription ?: return false
+        val appearance = read("caption bar appearance") { barsAppearance!!.invoke(description) as Int }
+            ?: return false
+        return appearance and APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND != 0
+    }
+
+    /**
+     * The appearance flags of the task's system bars its description carries (those of its
+     * top opaque activity, which Android updates whenever that activity's window asks for
+     * another appearance); null when the framework does not say.
+     */
+    fun describedAppearance(info: ActivityManager.RunningTaskInfo): Int? {
+        val description = info.taskDescription ?: return null
+        val method = barsAppearance ?: return null
+        return read("status bar appearance") { method.invoke(description) as Int }
+    }
+
+    /** The display the task is on (TaskInfo.displayId); the default display when unknown. */
+    fun displayId(info: ActivityManager.RunningTaskInfo): Int {
+        val field = displayIdField ?: return DEFAULT_DISPLAY
+        return read("display") { field.getInt(info) } ?: DEFAULT_DISPLAY
+    }
+
+    /** The status bar color the app set, as ARGB; 0 when it set none or it cannot be read. */
+    fun statusBarColor(info: ActivityManager.RunningTaskInfo): Int {
+        val description = info.taskDescription ?: return 0
+        return read("status bar color") { getStatusBarColor!!.invoke(description) as Int } ?: 0
+    }
+
+    /** The windowing mode the task is in (WindowConfiguration.WINDOWING_MODE_*); null when unknown. */
+    fun windowingMode(info: ActivityManager.RunningTaskInfo): Int? =
+        read("windowing mode") { getWindowingMode!!.invoke(windowConfiguration(info)) as Int }
+
+    /** The insets types the task asks to be visible; null when the framework does not say. */
+    fun requestedVisibleTypes(info: ActivityManager.RunningTaskInfo): Int? {
+        val field = requestedVisibleTypes ?: return null
+        return read("visible insets") { field.getInt(info) }
+    }
+
+    /**
+     * The manifest entry of the task's top activity, as the activity runs with it: Android
+     * decides by this one whether a change restarts the activity. Of an activity started through
+     * an alias it is the alias's, which takes these answers from the activity it names. Null when
+     * the framework does not say.
+     */
+    fun topActivity(info: ActivityManager.RunningTaskInfo): ActivityInfo? =
+        read("top activity") { topActivityInfo?.get(info) as ActivityInfo? }
+
+    /** The user ID of the app whose intent started the task; null when the framework does not say. */
+    fun effectiveUid(info: ActivityManager.RunningTaskInfo): Int? {
+        val field = effectiveUid ?: return null
+        return read("user ID") { field.getInt(info) }
+    }
+
+    /** The task's window container token; null when the framework does not say. */
+    fun token(info: ActivityManager.RunningTaskInfo): Any? = read("token") { token?.get(info) }
+
+    /** The orientation the task's top activity locks, from its screenOrientation. */
+    fun orientation(info: ActivityManager.RunningTaskInfo): TaskOrientation {
+        val activity = topActivity(info) ?: return TaskOrientation.UNSPECIFIED
+        return TaskOrientation.of(activity.screenOrientation)
+    }
+
+    fun focused(info: ActivityManager.RunningTaskInfo): Boolean =
+        read("focus") { isFocused!!.getBoolean(info) } ?: false
+
+    /**
+     * Whether the task's top activity cannot be resized, as it declares: its resize mode is
+     * unresizeable (ActivityInfo.resizeMode, from resizeableActivity="false"), or it sets a
+     * smallest or largest aspect ratio. Read from the activity, not from TaskInfo.isResizeable,
+     * which the developer option that forces every activity resizeable turns on for all. False
+     * when the framework does not say.
+     */
+    fun nonResizeable(info: ActivityManager.RunningTaskInfo): Boolean {
+        val activity = topActivity(info) ?: return false
+        val mode = resizeMode?.let { field -> read("resize mode") { field.getInt(activity) } }
+        if (mode == RESIZE_MODE_UNRESIZEABLE) return true
+        return listOfNotNull(minAspectRatio, maxAspectRatio).any { method ->
+            (read("aspect ratio") { method.invoke(activity) as Float } ?: 0f) > 0f
+        }
+    }
+
+    /** Whether the task is visible (TaskInfo.isVisible); true when the framework does not say. */
+    fun visible(info: ActivityManager.RunningTaskInfo): Boolean {
+        val field = isVisible ?: return true
+        return read("visibility") { field.getBoolean(info) } ?: true
+    }
+
+    private fun windowConfiguration(info: ActivityManager.RunningTaskInfo): Any =
+        windowConfiguration!!.get(configuration!!.get(info))!!
+
+    private fun <T> field(find: () -> T): T? = try {
+        find()
+    } catch (e: ReflectiveOperationException) {
+        log.warn("the framework has no task field the agent reads", e)
+        null
+    }
+
+    /** A member only some frameworks have: missing is not worth a warning. */
+    private fun <T> optional(find: () -> T): T? = try {
+        find()
+    } catch (e: ReflectiveOperationException) {
+        null
+    }
+
+    private fun <T> read(what: String, get: () -> T): T? = try {
+        get()
+    } catch (e: Exception) {
+        if (warned.add(what)) log.warn("could not read a task's $what", e)
+        null
+    }
+
+    private companion object {
+        // DisplayMetrics.DENSITY_DEFAULT: the density at which one dp is one pixel.
+        const val DENSITY_BASE = 160
+
+        // WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND.
+        const val APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND = 128
+
+        // ActivityInfo.RESIZE_MODE_UNRESIZEABLE.
+        const val RESIZE_MODE_UNRESIZEABLE = 0
+    }
+}
